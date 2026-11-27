@@ -1,0 +1,1184 @@
+--!strict
+--[[
+	DEPTH KING AUTO HOP, LEGACY POSE & SKILL FX OPTIMIZER (COMPLETE CLIENT SCRIPT)
+]]
+
+local Players = game:GetService("Players")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local UserInputService = game:GetService("UserInputService")
+local Lighting = game:GetService("Lighting")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+local PlaceId = game.PlaceId
+local CurrentJobId = game.JobId
+
+---------------------------------------------------------------------
+-- 1. CẤU HÌNH TỔNG THỂ
+---------------------------------------------------------------------
+local CONFIG = {
+	-- Trạng thái mặc định
+	DEFAULT_AUTO_ENABLED = true,
+	DEFAULT_FAST_MODE = true,
+
+	-- Giảm 90% đồ họa & hiệu ứng kỹ năng người chơi
+	PLAYER_FX_REDUCTION_RATIO = 0.90,
+	WORLD_FX_REDUCTION_RATIO = 0.90,
+	FAST_MODE_KEYWORDS = { "fast mode", "fastmode", "low gfx", "potato" },
+
+	-- Legacy Pose
+	LEGACY_POSE_NAMES = { "legacy pose", "legacypose", "depth pose" },
+	LEGACY_POSE_UNLOCK_KEYWORDS = { "unlock", "legacy pose", "equip", "open", "get" },
+	LEGACY_POSE_CHECK_INTERVAL = 8,
+
+	-- Hop server & cửa sổ chờ dưới 5 phút
+	MAX_WAIT_SECONDS = 300, -- 5 phút (300 giây)
+	INITIAL_LOAD_DELAY = 3,
+	HOP_COOLDOWN = 8,
+	TELEPORT_RETRY_DELAY = 3,
+	MAX_VISITED_HISTORY = 120,
+	MAX_PAGES_TO_SCAN = 5,
+	PAGE_SCAN_DELAY = 0.6,
+	MIN_FREE_SLOTS = 2,
+
+	-- Nhận diện Boss Depth King
+	BOSS_NAMES = { "Depth King", "DepthKing" },
+	CONTAINER_NAMES = { "Enemies", "Bosses", "NPCs", "Monsters" },
+
+	-- Vũ khí & chiến đấu (loại trừ phím V)
+	TARGET_WEAPON_CATEGORIES = { "Fruit", "Sword" },
+	ALLOWED_SKILL_KEYS = {
+		Enum.KeyCode.Z,
+		Enum.KeyCode.X,
+		Enum.KeyCode.C,
+		Enum.KeyCode.B,
+		Enum.KeyCode.F,
+	},
+	ATTACK_INTERVAL = 0.25,
+	COMBAT_DISTANCE = 12,
+
+	-- Nhặt rương sau khi hạ boss
+	LOOT_DURATION = 10,
+	CHEST_KEYWORDS = { "chest", "treasure", "drop", "box" },
+}
+
+local isAutoEnabled: boolean = CONFIG.DEFAULT_AUTO_ENABLED
+local isFastModeEnabled: boolean = CONFIG.DEFAULT_FAST_MODE
+local isHopping: boolean = false
+local holdServerForBoss: boolean = false -- Dừng hop khi boss có mặt hoặc sắp spawn <= 5 phút
+local lastLegacyPoseCheck: number = 0
+local visitedJobs: { [string]: boolean } = {}
+local visitedQueue: { string } = {}
+local worldFxConn: RBXScriptConnection? = nil
+local charAddedConn: RBXScriptConnection? = nil
+local charDescConn: RBXScriptConnection? = nil
+
+if CurrentJobId ~= "" then
+	visitedJobs[CurrentJobId] = true
+	table.insert(visitedQueue, CurrentJobId)
+end
+
+---------------------------------------------------------------------
+-- 2. GIẢM 90% HIỆU ỨNG KỸ NĂNG NGƯỜI CHƠI & FAST MODE
+---------------------------------------------------------------------
+local function reduceEffectInstance(inst: Instance, ratio: number)
+	if inst:IsA("ParticleEmitter") then
+		inst.Rate = math.max(0, inst.Rate * (1 - ratio))
+		if inst.Rate < 1 then
+			inst.Enabled = false
+		end
+	elseif inst:IsA("Trail") or inst:IsA("Beam") then
+		if math.random() < ratio then
+			inst.Enabled = false
+		end
+	elseif inst:IsA("Fire") or inst:IsA("Smoke") or inst:IsA("Sparkles") then
+		if math.random() < ratio then
+			inst.Enabled = false
+		end
+	elseif inst:IsA("Explosion") then
+		if math.random() < ratio then
+			inst.Visible = false
+		end
+	elseif inst:IsA("PointLight") or inst:IsA("SpotLight") or inst:IsA("SurfaceLight") then
+		if math.random() < ratio then
+			inst.Enabled = false
+		end
+	end
+end
+
+-- Giảm 90% hiệu ứng kỹ năng thuộc về nhân vật người chơi hiện tại
+local function reducePlayerSkillEffects(inst: Instance)
+	if not isFastModeEnabled then
+		return
+	end
+	local character = LocalPlayer.Character
+	if character and (inst:IsDescendantOf(character) or string.find(string.lower(inst.Name), string.lower(LocalPlayer.Name), 1, true)) then
+		reduceEffectInstance(inst, CONFIG.PLAYER_FX_REDUCTION_RATIO)
+	end
+end
+
+local function optimizeInstanceForFastMode(inst: Instance)
+	if not isFastModeEnabled then
+		return
+	end
+
+	if inst:IsA("BasePart") then
+		inst.Material = Enum.Material.SmoothPlastic
+		inst.Reflectance = 0
+		inst.CastShadow = false
+	elseif inst:IsA("Decal") or inst:IsA("Texture") then
+		if string.lower(inst.Name) ~= "face" then
+			inst.Transparency = 1
+		end
+	elseif inst:IsA("SpecialMesh") then
+		inst.TextureId = ""
+	elseif inst:IsA("MeshPart") then
+		inst.TextureID = ""
+		inst.Material = Enum.Material.SmoothPlastic
+		inst.CastShadow = false
+	end
+
+	reduceEffectInstance(inst, CONFIG.WORLD_FX_REDUCTION_RATIO)
+	reducePlayerSkillEffects(inst)
+end
+
+local function bindCharacterSkillReduction(character: Model)
+	if charDescConn then
+		charDescConn:Disconnect()
+		charDescConn = nil
+	end
+
+	for _, desc in ipairs(character:GetDescendants()) do
+		reducePlayerSkillEffects(desc)
+	end
+
+	charDescConn = character.DescendantAdded:Connect(function(desc: Instance)
+		if isFastModeEnabled then
+			task.defer(reducePlayerSkillEffects, desc)
+		end
+	end)
+end
+
+local function triggerInGameFastModeSetting()
+	local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if playerGui then
+		for _, obj in ipairs(playerGui:GetDescendants()) do
+			if obj:IsA("TextButton") or obj:IsA("ImageButton") then
+				local labelText = obj:IsA("TextButton") and obj.Text or ""
+				for _, child in ipairs(obj:GetDescendants()) do
+					if child:IsA("TextLabel") then
+						labelText = labelText .. " " .. child.Text
+					end
+				end
+
+				local lower = string.lower(labelText)
+				for _, kw in ipairs(CONFIG.FAST_MODE_KEYWORDS) do
+					if string.find(lower, kw, 1, true) then
+						if string.find(lower, "off", 1, true) or string.find(lower, "false", 1, true) then
+							pcall(function()
+								if typeof(firesignal) == "function" then
+									firesignal(obj.MouseButton1Click)
+								end
+							end)
+						end
+						break
+					end
+				end
+			end
+		end
+	end
+
+	for _, item in ipairs(LocalPlayer:GetDescendants()) do
+		if item:IsA("BoolValue") then
+			local lowerName = string.lower(item.Name)
+			if string.find(lowerName, "fastmode", 1, true) or string.find(lowerName, "lowgfx", 1, true) then
+				item.Value = true
+			end
+		end
+	end
+end
+
+local function enableFastMode()
+	isFastModeEnabled = true
+
+	pcall(function()
+		settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+	end)
+
+	pcall(function()
+		Lighting.GlobalShadows = false
+		Lighting.FogEnd = 9e9
+		Lighting.Brightness = 1
+		for _, effect in ipairs(Lighting:GetChildren()) do
+			if effect:IsA("PostEffect") or effect:IsA("Atmosphere") or effect:IsA("Clouds") then
+				(effect :: any).Enabled = false
+			end
+		end
+	end)
+
+	local terrain = workspace:FindFirstChildOfClass("Terrain")
+	if terrain then
+		pcall(function()
+			terrain.WaterWaveSize = 0
+			terrain.WaterWaveSpeed = 0
+			terrain.WaterReflectance = 0
+			terrain.WaterTransparency = 0
+			terrain.Decoration = false
+		end)
+	end
+
+	triggerInGameFastModeSetting()
+
+	if LocalPlayer.Character then
+		bindCharacterSkillReduction(LocalPlayer.Character)
+	end
+	if not charAddedConn then
+		charAddedConn = LocalPlayer.CharacterAdded:Connect(function(char: Model)
+			if isFastModeEnabled then
+				task.defer(bindCharacterSkillReduction, char)
+			end
+		end)
+	end
+
+	for _, descendant in ipairs(workspace:GetDescendants()) do
+		optimizeInstanceForFastMode(descendant)
+	end
+
+	if worldFxConn then
+		worldFxConn:Disconnect()
+	end
+	worldFxConn = workspace.DescendantAdded:Connect(function(descendant: Instance)
+		if isFastModeEnabled then
+			task.defer(optimizeInstanceForFastMode, descendant)
+		end
+	end)
+end
+
+local function disableFastMode()
+	isFastModeEnabled = false
+	if worldFxConn then
+		worldFxConn:Disconnect()
+		worldFxConn = nil
+	end
+	if charDescConn then
+		charDescConn:Disconnect()
+		charDescConn = nil
+	end
+	pcall(function()
+		settings().Rendering.QualityLevel = Enum.QualityLevel.Automatic
+		Lighting.GlobalShadows = true
+	end)
+end
+
+---------------------------------------------------------------------
+-- 3. UNLOCK / KÍCH HOẠT LEGACY POSE ĐỂ XEM THỜI GIAN SPAWN
+---------------------------------------------------------------------
+local function isLegacyPoseName(name: string): boolean
+	local lower = string.lower(name)
+	for _, target in ipairs(CONFIG.LEGACY_POSE_NAMES) do
+		if string.find(lower, target, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function hasLegacyPose(): boolean
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+	if backpack then
+		for _, item in ipairs(backpack:GetChildren()) do
+			if isLegacyPoseName(item.Name) then
+				return true
+			end
+		end
+	end
+
+	local character = LocalPlayer.Character
+	if character then
+		for _, item in ipairs(character:GetChildren()) do
+			if isLegacyPoseName(item.Name) then
+				return true
+			end
+		end
+	end
+
+	local poseAttr = LocalPlayer:GetAttribute("HasLegacyPose") or LocalPlayer:GetAttribute("LegacyPose")
+	if poseAttr == true then
+		return true
+	end
+
+	return false
+end
+
+local function ensureLegacyPoseUnlocked()
+	local now = os.clock()
+	if now - lastLegacyPoseCheck < CONFIG.LEGACY_POSE_CHECK_INTERVAL then
+		return
+	end
+	lastLegacyPoseCheck = now
+
+	if hasLegacyPose() then
+		return
+	end
+
+	-- 1. Thử kích hoạt nút/UI mở khóa hoặc lấy Legacy Pose nếu có trong PlayerGui
+	local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if playerGui then
+		for _, obj in ipairs(playerGui:GetDescendants()) do
+			if obj:IsA("TextButton") or obj:IsA("ImageButton") then
+				local text = obj:IsA("TextButton") and obj.Text or ""
+				for _, child in ipairs(obj:GetDescendants()) do
+					if child:IsA("TextLabel") then
+						text = text .. " " .. child.Text
+					end
+				end
+				local lower = string.lower(text)
+				if string.find(lower, "legacy", 1, true) and string.find(lower, "pose", 1, true) then
+					pcall(function()
+						if typeof(firesignal) == "function" then
+							firesignal(obj.MouseButton1Click)
+						end
+					end)
+				end
+			end
+		end
+	end
+
+	-- 2. Thử tương tác ProximityPrompt hoặc ClickDetector liên quan đến Legacy Pose trong workspace
+	local character = LocalPlayer.Character
+	local myRoot = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if isLegacyPoseName(desc.Name) then
+			local prompt = desc:IsA("ProximityPrompt") and desc or desc:FindFirstChildWhichIsA("ProximityPrompt", true)
+			if prompt and typeof(fireproximityprompt) == "function" then
+				pcall(function()
+					fireproximityprompt(prompt)
+				end)
+			end
+
+			local click = desc:IsA("ClickDetector") and desc or desc:FindFirstChildWhichIsA("ClickDetector", true)
+			if click and typeof(fireclickdetector) == "function" then
+				pcall(function()
+					fireclickdetector(click)
+				end)
+			end
+
+			if myRoot and (desc:IsA("BasePart") or desc:IsA("Model")) then
+				local part: BasePart? = desc:IsA("BasePart") and desc or desc.PrimaryPart
+				if part and typeof(firetouchinterest) == "function" then
+					pcall(function()
+						firetouchinterest(myRoot, part, 0)
+						task.wait(0.05)
+						firetouchinterest(myRoot, part, 1)
+					end)
+				end
+			end
+		end
+	end
+end
+
+---------------------------------------------------------------------
+-- 4. MENU KÉO THẢ & ĐIỀU KHIỂN BẬT/TẮT
+---------------------------------------------------------------------
+local updateStatusLabel: (text: string) -> () = function() end
+local syncToggleVisuals: () -> () = function() end
+
+local function createDraggableMenu()
+	local parentContainer: Instance = LocalPlayer:WaitForChild("PlayerGui")
+	pcall(function()
+		local oldCore = CoreGui:FindFirstChild("DepthKingMasterGUI")
+		if oldCore then
+			oldCore:Destroy()
+		end
+		parentContainer = CoreGui
+	end)
+
+	local oldPlayerGui = parentContainer:FindFirstChild("DepthKingMasterGUI")
+	if oldPlayerGui then
+		oldPlayerGui:Destroy()
+	end
+
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = "DepthKingMasterGUI"
+	screenGui.ResetOnSpawn = false
+	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	screenGui.Parent = parentContainer
+
+	local mainFrame = Instance.new("Frame")
+	mainFrame.Name = "MainFrame"
+	mainFrame.Size = UDim2.new(0, 275, 0, 196)
+	mainFrame.Position = UDim2.new(0, 24, 0.5, -98)
+	mainFrame.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+	mainFrame.BorderSizePixel = 0
+	mainFrame.Active = true
+	mainFrame.Parent = screenGui
+
+	local mainCorner = Instance.new("UICorner")
+	mainCorner.CornerRadius = UDim.new(0, 10)
+	mainCorner.Parent = mainFrame
+
+	local mainStroke = Instance.new("UIStroke")
+	mainStroke.Color = Color3.fromRGB(60, 66, 82)
+	mainStroke.Thickness = 1.5
+	mainStroke.Parent = mainFrame
+
+	local headerBar = Instance.new("Frame")
+	headerBar.Name = "HeaderBar"
+	headerBar.Size = UDim2.new(1, 0, 0, 34)
+	headerBar.BackgroundColor3 = Color3.fromRGB(32, 35, 45)
+	headerBar.BorderSizePixel = 0
+	headerBar.Parent = mainFrame
+
+	local headerCorner = Instance.new("UICorner")
+	headerCorner.CornerRadius = UDim.new(0, 10)
+	headerCorner.Parent = headerBar
+
+	local headerBottomMask = Instance.new("Frame")
+	headerBottomMask.Size = UDim2.new(1, 0, 0, 10)
+	headerBottomMask.Position = UDim2.new(0, 0, 1, -10)
+	headerBottomMask.BackgroundColor3 = Color3.fromRGB(32, 35, 45)
+	headerBottomMask.BorderSizePixel = 0
+	headerBottomMask.Parent = headerBar
+
+	local titleLabel = Instance.new("TextLabel")
+	titleLabel.Size = UDim2.new(1, -46, 1, 0)
+	titleLabel.Position = UDim2.new(0, 12, 0, 0)
+	titleLabel.BackgroundTransparency = 1
+	titleLabel.Font = Enum.Font.GothamBold
+	titleLabel.Text = "Depth King • Auto Hop & Farm"
+	titleLabel.TextColor3 = Color3.fromRGB(240, 244, 250)
+	titleLabel.TextSize = 13
+	titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+	titleLabel.Parent = headerBar
+
+	local minimizeBtn = Instance.new("TextButton")
+	minimizeBtn.Size = UDim2.new(0, 24, 0, 24)
+	minimizeBtn.Position = UDim2.new(1, -30, 0.5, -12)
+	minimizeBtn.BackgroundColor3 = Color3.fromRGB(48, 53, 68)
+	minimizeBtn.Font = Enum.Font.GothamBold
+	minimizeBtn.Text = "-"
+	minimizeBtn.TextColor3 = Color3.fromRGB(225, 230, 240)
+	minimizeBtn.TextSize = 16
+	minimizeBtn.Parent = headerBar
+
+	local minCorner = Instance.new("UICorner")
+	minCorner.CornerRadius = UDim.new(0, 6)
+	minCorner.Parent = minimizeBtn
+
+	local contentFrame = Instance.new("Frame")
+	contentFrame.Name = "ContentFrame"
+	contentFrame.Size = UDim2.new(1, -24, 1, -44)
+	contentFrame.Position = UDim2.new(0, 12, 0, 40)
+	contentFrame.BackgroundTransparency = 1
+	contentFrame.Parent = mainFrame
+
+	local function createSwitchRow(yOffset: number, labelText: string): (TextButton, Frame)
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 36)
+		row.Position = UDim2.new(0, 0, 0, yOffset)
+		row.BackgroundColor3 = Color3.fromRGB(30, 33, 42)
+		row.BorderSizePixel = 0
+		row.Parent = contentFrame
+
+		local rowCorner = Instance.new("UICorner")
+		rowCorner.CornerRadius = UDim.new(0, 8)
+		rowCorner.Parent = row
+
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, -66, 1, 0)
+		lbl.Position = UDim2.new(0, 10, 0, 0)
+		lbl.BackgroundTransparency = 1
+		lbl.Font = Enum.Font.GothamSemibold
+		lbl.Text = labelText
+		lbl.TextColor3 = Color3.fromRGB(232, 236, 245)
+		lbl.TextSize = 12
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Parent = row
+
+		local track = Instance.new("TextButton")
+		track.Size = UDim2.new(0, 46, 0, 22)
+		track.Position = UDim2.new(1, -54, 0.5, -11)
+		track.BackgroundColor3 = Color3.fromRGB(46, 184, 114)
+		track.Text = ""
+		track.AutoButtonColor = false
+		track.Parent = row
+
+		local trackCorner = Instance.new("UICorner")
+		trackCorner.CornerRadius = UDim.new(1, 0)
+		trackCorner.Parent = track
+
+		local knob = Instance.new("Frame")
+		knob.Size = UDim2.new(0, 18, 0, 18)
+		knob.Position = UDim2.new(1, -20, 0.5, -9)
+		knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+		knob.BorderSizePixel = 0
+		knob.Parent = track
+
+		local knobCorner = Instance.new("UICorner")
+		knobCorner.CornerRadius = UDim.new(1, 0)
+		knobCorner.Parent = knob
+
+		return track, knob
+	end
+
+	local autoTrack, autoKnob = createSwitchRow(0, "Auto Hop & Đánh Boss")
+	local fastTrack, fastKnob = createSwitchRow(44, "Fast Mode (-90% Hiệu ứng)")
+
+	local statusLabel = Instance.new("TextLabel")
+	statusLabel.Name = "StatusLabel"
+	statusLabel.Size = UDim2.new(1, 0, 0, 52)
+	statusLabel.Position = UDim2.new(0, 0, 0, 88)
+	statusLabel.BackgroundColor3 = Color3.fromRGB(17, 19, 24)
+	statusLabel.BorderSizePixel = 0
+	statusLabel.Font = Enum.Font.Gotham
+	statusLabel.Text = "Trạng thái: Đang khởi tạo..."
+	statusLabel.TextColor3 = Color3.fromRGB(175, 185, 205)
+	statusLabel.TextSize = 11
+	statusLabel.TextWrapped = true
+	statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+	statusLabel.TextYAlignment = Enum.TextYAlignment.Center
+	statusLabel.Parent = contentFrame
+
+	local statusCorner = Instance.new("UICorner")
+	statusCorner.CornerRadius = UDim.new(0, 6)
+	statusCorner.Parent = statusLabel
+
+	local statusPadding = Instance.new("UIPadding")
+	statusPadding.PaddingLeft = UDim.new(0, 8)
+	statusPadding.PaddingRight = UDim.new(0, 8)
+	statusPadding.Parent = statusLabel
+
+	local function applySwitchState(track: TextButton, knob: Frame, state: boolean)
+		if state then
+			track.BackgroundColor3 = Color3.fromRGB(46, 184, 114)
+			knob.Position = UDim2.new(1, -20, 0.5, -9)
+		else
+			track.BackgroundColor3 = Color3.fromRGB(92, 98, 112)
+			knob.Position = UDim2.new(0, 2, 0.5, -9)
+		end
+	end
+
+	syncToggleVisuals = function()
+		applySwitchState(autoTrack, autoKnob, isAutoEnabled)
+		applySwitchState(fastTrack, fastKnob, isFastModeEnabled)
+	end
+
+	updateStatusLabel = function(text: string)
+		statusLabel.Text = "Trạng thái: " .. text
+	end
+
+	syncToggleVisuals()
+
+	autoTrack.MouseButton1Click:Connect(function()
+		isAutoEnabled = not isAutoEnabled
+		syncToggleVisuals()
+		updateStatusLabel(isAutoEnabled and "Đã BẬT Auto Hop & Boss." or "Đã TẮT Auto (tạm dừng).")
+	end)
+
+	fastTrack.MouseButton1Click:Connect(function()
+		if isFastModeEnabled then
+			disableFastMode()
+			updateStatusLabel("Đã TẮT Fast Mode.")
+		else
+			enableFastMode()
+			updateStatusLabel("Đã BẬT Fast Mode (-90% hiệu ứng).")
+		end
+		syncToggleVisuals()
+	end)
+
+	local isMinimized = false
+	minimizeBtn.MouseButton1Click:Connect(function()
+		isMinimized = not isMinimized
+		if isMinimized then
+			contentFrame.Visible = false
+			mainFrame.Size = UDim2.new(0, 275, 0, 34)
+			minimizeBtn.Text = "+"
+		else
+			mainFrame.Size = UDim2.new(0, 275, 0, 196)
+			contentFrame.Visible = true
+			minimizeBtn.Text = "-"
+		end
+	end)
+
+	local dragging = false
+	local dragInput: InputObject? = nil
+	local dragStart: Vector3
+	local startPos: UDim2
+
+	headerBar.InputBegan:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = mainFrame.Position
+
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end)
+
+	headerBar.InputChanged:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			dragInput = input
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input: InputObject)
+		if input == dragInput and dragging then
+			local delta = input.Position - dragStart
+			mainFrame.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end)
+end
+
+createDraggableMenu()
+
+if isFastModeEnabled then
+	enableFastMode()
+end
+
+---------------------------------------------------------------------
+-- 5. QUẢN LÝ LỊCH SỬ SERVER & QUÉT SERVER CÔNG KHAI
+---------------------------------------------------------------------
+local function markVisited(jobId: string)
+	if jobId == "" or visitedJobs[jobId] then
+		return
+	end
+
+	visitedJobs[jobId] = true
+	table.insert(visitedQueue, jobId)
+
+	if #visitedQueue > CONFIG.MAX_VISITED_HISTORY then
+		local oldest = table.remove(visitedQueue, 1)
+		if oldest then
+			visitedJobs[oldest] = nil
+		end
+	end
+end
+
+local function httpGetBody(url: string): string?
+	local reqFn = (typeof(http_request) == "function" and http_request)
+		or (typeof(request) == "function" and request)
+		or (typeof(syn) == "table" and typeof(syn.request) == "function" and syn.request)
+		or nil
+
+	if not reqFn then
+		updateStatusLabel("Lỗi: Client không hỗ trợ HTTP request.")
+		return nil
+	end
+
+	local ok, response = pcall(function()
+		return reqFn({
+			Url = url,
+			Method = "GET",
+			Headers = { ["Accept"] = "application/json" },
+		})
+	end)
+
+	if ok and typeof(response) == "table" and typeof(response.Body) == "string" then
+		return response.Body
+	end
+	return nil
+end
+
+local function fetchServerPage(cursor: string?, sortOrder: string?): { data: { any }?, nextPageCursor: string? }?
+	local order = sortOrder or "Asc"
+	local url = string.format(
+		"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&limit=100%s",
+		PlaceId,
+		order,
+		cursor and ("&cursor=" .. HttpService:UrlEncode(cursor)) or ""
+	)
+
+	local body = httpGetBody(url)
+	if not body then
+		return nil
+	end
+
+	local ok, decoded = pcall(function()
+		return HttpService:JSONDecode(body)
+	end)
+
+	return (ok and typeof(decoded) == "table") and decoded or nil
+end
+
+local function collectCandidatesFromPage(
+	page: { data: { any }?, nextPageCursor: string? }?,
+	bestCandidates: { string },
+	tightCandidates: { string },
+	visitedFallback: { string }
+)
+	if not page or typeof(page.data) ~= "table" then
+		return
+	end
+
+	for _, server in ipairs(page.data) do
+		if typeof(server) == "table" then
+			local jobId = server.id
+			local playing = tonumber(server.playing) or 0
+			local maxPlayers = tonumber(server.maxPlayers) or 0
+			local freeSlots = maxPlayers - playing
+
+			if typeof(jobId) == "string" and jobId ~= "" and jobId ~= CurrentJobId and maxPlayers > 0 and freeSlots >= 1 then
+				if not visitedJobs[jobId] then
+					if freeSlots >= CONFIG.MIN_FREE_SLOTS then
+						table.insert(bestCandidates, jobId)
+					else
+						table.insert(tightCandidates, jobId)
+					end
+				else
+					table.insert(visitedFallback, jobId)
+				end
+			end
+		end
+	end
+end
+
+local function hopToNewServer(): boolean
+	if not isAutoEnabled or isHopping or holdServerForBoss then
+		return false
+	end
+
+	isHopping = true
+
+	local bestCandidates: { string } = {}
+	local tightCandidates: { string } = {}
+	local visitedFallback: { string } = {}
+
+	local cursor: string? = nil
+	local pagesScanned = 0
+
+	while pagesScanned < CONFIG.MAX_PAGES_TO_SCAN do
+		if not isAutoEnabled or holdServerForBoss then
+			isHopping = false
+			return false
+		end
+
+		pagesScanned += 1
+		updateStatusLabel(string.format("Quét server (trang %d/%d)...", pagesScanned, CONFIG.MAX_PAGES_TO_SCAN))
+
+		local page = fetchServerPage(cursor, "Asc")
+		if not page then
+			break
+		end
+
+		collectCandidatesFromPage(page, bestCandidates, tightCandidates, visitedFallback)
+
+		if #bestCandidates >= 5 then
+			break
+		end
+
+		if typeof(page.nextPageCursor) == "string" and page.nextPageCursor ~= "" then
+			cursor = page.nextPageCursor
+			task.wait(CONFIG.PAGE_SCAN_DELAY)
+		else
+			break
+		end
+	end
+
+	local targetJobId: string? = nil
+	if #bestCandidates > 0 then
+		targetJobId = bestCandidates[math.random(1, #bestCandidates)]
+	elseif #tightCandidates > 0 then
+		targetJobId = tightCandidates[math.random(1, #tightCandidates)]
+	elseif #visitedFallback > 0 then
+		table.clear(visitedJobs)
+		table.clear(visitedQueue)
+		if CurrentJobId ~= "" then
+			visitedJobs[CurrentJobId] = true
+			table.insert(visitedQueue, CurrentJobId)
+		end
+		targetJobId = visitedFallback[math.random(1, #visitedFallback)]
+	end
+
+	if not targetJobId then
+		updateStatusLabel("Chưa tìm thấy server trống, thử lại...")
+		isHopping = false
+		return false
+	end
+
+	markVisited(targetJobId)
+	updateStatusLabel("Đang hop sang: " .. string.sub(targetJobId, 1, 8) .. "...")
+
+	local ok, err = pcall(function()
+		TeleportService:TeleportToPlaceInstance(PlaceId, targetJobId, LocalPlayer)
+	end)
+
+	if not ok then
+		warn("[DepthKingAuto] Lỗi TeleportToPlaceInstance:", tostring(err))
+		updateStatusLabel("Lỗi Teleport, đang thử lại...")
+		isHopping = false
+		return false
+	end
+
+	return true
+end
+
+TeleportService.TeleportInitFailed:Connect(function(player: Player, teleportResult: Enum.TeleportResult, errorMessage: string)
+	if player == LocalPlayer then
+		warn(string.format("[DepthKingAuto] TeleportInitFailed (%s): %s", tostring(teleportResult), errorMessage))
+		isHopping = false
+		if isAutoEnabled and not holdServerForBoss then
+			updateStatusLabel("Teleport thất bại, thử lại...")
+			task.wait(CONFIG.TELEPORT_RETRY_DELAY)
+			hopToNewServer()
+		end
+	end
+end)
+
+---------------------------------------------------------------------
+-- 6. NHẬN DIỆN BOSS DEPTH KING & THỜI GIAN SPAWN (< 5 PHÚT)
+---------------------------------------------------------------------
+local function parseTimeToSeconds(text: string): number?
+	local cleaned = string.match(text, "%d+:%d[%d:]*")
+	if not cleaned then
+		return nil
+	end
+
+	local parts = {}
+	for token in string.gmatch(cleaned, "%d+") do
+		table.insert(parts, tonumber(token))
+	end
+
+	if #parts == 2 then
+		return parts[1] * 60 + parts[2]
+	elseif #parts == 3 then
+		return parts[1] * 3600 + parts[2] * 60 + parts[3]
+	end
+	return nil
+end
+
+local function findDepthKingModel(): Model?
+	for _, containerName in ipairs(CONFIG.CONTAINER_NAMES) do
+		local folder = workspace:FindFirstChild(containerName)
+		if folder then
+			for _, bossName in ipairs(CONFIG.BOSS_NAMES) do
+				local found = folder:FindFirstChild(bossName, true)
+				if found and found:IsA("Model") then
+					local hum = found:FindFirstChildOfClass("Humanoid")
+					if hum and hum.Health > 0 then
+						return found
+					end
+				end
+			end
+		end
+	end
+
+	for _, bossName in ipairs(CONFIG.BOSS_NAMES) do
+		local found = workspace:FindFirstChild(bossName, true)
+		if found and found:IsA("Model") then
+			local hum = found:FindFirstChildOfClass("Humanoid")
+			if hum and hum.Health > 0 then
+				return found
+			end
+		end
+	end
+
+	return nil
+end
+
+local function getRemainingSpawnSeconds(): number?
+	local attrRemaining = workspace:GetAttribute("DepthKingRemaining") or ReplicatedStorage:GetAttribute("DepthKingRemaining")
+	if typeof(attrRemaining) == "number" then
+		return attrRemaining
+	end
+
+	local valueObj = workspace:FindFirstChild("DepthKingTimer", true) or ReplicatedStorage:FindFirstChild("DepthKingTimer", true)
+	if valueObj and (valueObj:IsA("NumberValue") or valueObj:IsA("IntValue")) then
+		return valueObj.Value
+	end
+
+	local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if playerGui then
+		for _, descendant in ipairs(playerGui:GetDescendants()) do
+			if descendant:IsA("TextLabel") and descendant.Visible then
+				local lowerText = string.lower(descendant.Text)
+				if string.find(lowerText, "depth", 1, true) then
+					local sec = parseTimeToSeconds(descendant.Text)
+					if sec then
+						return sec
+					end
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+---------------------------------------------------------------------
+-- 7. CHỌN VŨ KHÍ (FRUIT & SWORD) VÀ CHIẾN ĐẤU (LOẠI TRỪ PHÍM V)
+---------------------------------------------------------------------
+local function matchWeaponCategory(tool: Tool, category: string): boolean
+	local lowerCat = string.lower(category)
+	local toolType = tool:GetAttribute("Type") or tool:GetAttribute("Category") or tool.ToolTip
+	if typeof(toolType) == "string" and string.find(string.lower(toolType), lowerCat, 1, true) then
+		return true
+	end
+	if string.find(string.lower(tool.Name), lowerCat, 1, true) then
+		return true
+	end
+	return false
+end
+
+local function getCombatTools(): { Tool }
+	local character = LocalPlayer.Character
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+	local foundTools: { Tool } = {}
+
+	local allTools: { Tool } = {}
+	if character then
+		for _, item in ipairs(character:GetChildren()) do
+			if item:IsA("Tool") then
+				table.insert(allTools, item)
+			end
+		end
+	end
+	if backpack then
+		for _, item in ipairs(backpack:GetChildren()) do
+			if item:IsA("Tool") then
+				table.insert(allTools, item)
+			end
+		end
+	end
+
+	for _, category in ipairs(CONFIG.TARGET_WEAPON_CATEGORIES) do
+		for _, tool in ipairs(allTools) do
+			if matchWeaponCategory(tool, category) then
+				table.insert(foundTools, tool)
+				break
+			end
+		end
+	end
+
+	if #foundTools == 0 then
+		for i = 1, math.min(2, #allTools) do
+			table.insert(foundTools, allTools[i])
+		end
+	end
+
+	return foundTools
+end
+
+local function equipTool(tool: Tool)
+	local character = LocalPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if humanoid and tool.Parent ~= character then
+		humanoid:EquipTool(tool)
+	end
+end
+
+local function performNormalAttack(tool: Tool?)
+	if tool then
+		pcall(function()
+			tool:Activate()
+		end)
+	end
+	pcall(function()
+		VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 1)
+		task.wait(0.03)
+		VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 1)
+	end)
+end
+
+local function pressSkillKey(keyCode: Enum.KeyCode)
+	if keyCode == Enum.KeyCode.V then
+		return
+	end
+	pcall(function()
+		VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
+		task.wait(0.05)
+		VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
+	end)
+end
+
+local function fightBossUntilDead(bossModel: Model): boolean
+	updateStatusLabel("Đang đánh Depth King (Fruit & Sword, bỏ V)...")
+
+	local skillIndex = 1
+	local toolIndex = 1
+
+	while bossModel.Parent ~= nil do
+		if not isAutoEnabled then
+			updateStatusLabel("Đã dừng chiến đấu (Menu TẮT).")
+			return false
+		end
+
+		local bossHum = bossModel:FindFirstChildOfClass("Humanoid")
+		local bossRoot = bossModel:FindFirstChild("HumanoidRootPart") or bossModel.PrimaryPart
+		if not bossHum or bossHum.Health <= 0 or not bossRoot then
+			break
+		end
+
+		local character = LocalPlayer.Character
+		local myRoot = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+		if myRoot then
+			local targetPos = bossRoot.Position + Vector3.new(0, CONFIG.COMBAT_DISTANCE, 0)
+			myRoot.CFrame = CFrame.lookAt(targetPos, bossRoot.Position)
+		end
+
+		local combatTools = getCombatTools()
+		local activeTool: Tool? = nil
+		if #combatTools > 0 then
+			toolIndex = ((toolIndex - 1) % #combatTools) + 1
+			activeTool = combatTools[toolIndex]
+			equipTool(activeTool)
+		end
+
+		performNormalAttack(activeTool)
+
+		local keyCode = CONFIG.ALLOWED_SKILL_KEYS[skillIndex]
+		if keyCode then
+			pressSkillKey(keyCode)
+		end
+
+		skillIndex += 1
+		if skillIndex > #CONFIG.ALLOWED_SKILL_KEYS then
+			skillIndex = 1
+			toolIndex += 1
+		end
+
+		task.wait(CONFIG.ATTACK_INTERVAL)
+	end
+
+	updateStatusLabel("Đã hạ gục Depth King!")
+	return true
+end
+
+---------------------------------------------------------------------
+-- 8. NHẶT RƯƠNG TRONG 10 GIÂY SAU KHI BOSS CHẾT
+---------------------------------------------------------------------
+local function isChestObject(inst: Instance): boolean
+	local lowerName = string.lower(inst.Name)
+	for _, kw in ipairs(CONFIG.CHEST_KEYWORDS) do
+		if string.find(lowerName, kw, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function collectChestsForDuration(durationSeconds: number): boolean
+	local deadline = os.clock() + durationSeconds
+
+	while os.clock() < deadline do
+		if not isAutoEnabled then
+			updateStatusLabel("Đã dừng nhặt rương (Menu TẮT).")
+			return false
+		end
+
+		local remainingTime = math.max(0, math.ceil(deadline - os.clock()))
+		updateStatusLabel(string.format("Đang nhặt rương thưởng... (%ds)", remainingTime))
+
+		local character = LocalPlayer.Character
+		local myRoot = character and character:FindFirstChild("HumanoidRootPart") :: BasePart?
+
+		if myRoot then
+			for _, obj in ipairs(workspace:GetDescendants()) do
+				if os.clock() >= deadline or not isAutoEnabled then
+					break
+				end
+
+				if isChestObject(obj) then
+					local targetPart: BasePart? = nil
+					if obj:IsA("BasePart") then
+						targetPart = obj
+					elseif obj:IsA("Model") then
+						targetPart = obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true)
+					end
+
+					if targetPart and targetPart.Parent then
+						myRoot.CFrame = targetPart.CFrame + Vector3.new(0, 3, 0)
+
+						local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true)
+						if prompt and typeof(fireproximityprompt) == "function" then
+							pcall(function()
+								fireproximityprompt(prompt)
+							end)
+						end
+
+						if typeof(firetouchinterest) == "function" then
+							pcall(function()
+								firetouchinterest(myRoot, targetPart, 0)
+								task.wait(0.05)
+								firetouchinterest(myRoot, targetPart, 1)
+							end)
+						end
+
+						task.wait(0.2)
+					end
+				end
+			end
+		end
+
+		task.wait(0.3)
+	end
+
+	return true
+end
+
+---------------------------------------------------------------------
+-- 9. VÒNG LẶP ĐIỀU PHỐI CHÍNH
+---------------------------------------------------------------------
+task.spawn(function()
+	if not LocalPlayer.Character then
+		LocalPlayer.CharacterAdded:Wait()
+	end
+
+	task.wait(CONFIG.INITIAL_LOAD_DELAY)
+
+	if isFastModeEnabled then
+		triggerInGameFastModeSetting()
+	end
+
+	while true do
+		if not isAutoEnabled then
+			updateStatusLabel("Đang TẮT Auto. Gạt nút trên menu để chạy.")
+			task.wait(0.5)
+			continue
+		end
+
+		ensureLegacyPoseUnlocked()
+
+		local boss = findDepthKingModel()
+		local remaining = getRemainingSpawnSeconds()
+		local isImminent = (remaining ~= nil and remaining > 0 and remaining <= CONFIG.MAX_WAIT_SECONDS)
+
+		if boss or isImminent then
+			-- Khóa hop để ở lại chờ/đánh boss cho tới khi tiêu diệt và nhặt rương xong
+			holdServerForBoss = true
+
+			if boss then
+				local killed = fightBossUntilDead(boss)
+				if killed and isAutoEnabled then
+					local looted = collectChestsForDuration(CONFIG.LOOT_DURATION)
+					if looted and isAutoEnabled then
+						-- Mở lại hop chỉ sau khi boss bị tiêu diệt và nhặt rương xong
+						holdServerForBoss = false
+						while isAutoEnabled and not hopToNewServer() do
+							task.wait(CONFIG.HOP_COOLDOWN)
+						end
+					end
+				end
+			else
+				updateStatusLabel(string.format("Dừng hop: boss spawn sau %ds...", remaining :: number))
+				task.wait(1)
+			end
+		else
+			holdServerForBoss = false
+			updateStatusLabel("Chưa có boss (< 5p). Đang hop...")
+			hopToNewServer()
+			task.wait(CONFIG.HOP_COOLDOWN)
+		end
+	end
+end)
