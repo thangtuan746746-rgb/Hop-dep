@@ -1,0 +1,225 @@
+--!strict
+--[[
+	DEPTH KING UNIFIED SERVER MANAGER (ROBLOX STUDIO / SERVER-SIDE)
+	Gộp đồng bộ:
+	1. Cập nhật bộ đếm thời gian spawn (Attribute trên workspace & ReplicatedStorage.BossStatus).
+	2. Phát tín hiệu liên server qua MessagingService khi thời gian còn dưới 5 phút (300s).
+	3. Lắng nghe cảnh báo từ các server khác để lưu JobId & thời gian mới nhất.
+	4. Sinh boss mẫu từ ServerScriptService.BossTemplates.Depth King, xử lý khi boss chết,
+	   duy trì rương/điểm rơi trong 10 giây rồi dọn dẹp và đặt lại chu kỳ tiếp theo.
+	5. Xử lý RemoteEvent "TeleportToBossServer" có kiểm tra kiểu dữ liệu, chống lặp JobId
+	   hiện tại, giới hạn cooldown theo người chơi và gọi TeleportService:TeleportAsync.
+]]
+
+local MessagingService = game:GetService("MessagingService")
+local TeleportService = game:GetService("TeleportService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerScriptService = game:GetService("ServerScriptService")
+
+---------------------------------------------------------------------
+-- 1. CẤU HÌNH HỆ THỐNG
+---------------------------------------------------------------------
+local CONFIG = {
+	BOSS_NAME = "Depth King",
+	BOSS_TEMPLATE_FOLDER = "BossTemplates",
+	SPAWN_INTERVAL_SECONDS = 10800, -- 3 giờ (10800 giây)
+	ALERT_WINDOW_SECONDS = 300, -- Dưới 5 phút (300 giây)
+	LOOT_CLEANUP_SECONDS = 10, -- Thời gian duy trì sau khi hạ boss (10 giây)
+	TELEPORT_COOLDOWN_SECONDS = 8, -- Giãn cách giữa các yêu cầu teleport của cùng 1 người chơi
+	TOPIC_NAME = "DepthKingSpawnAlert",
+	REMOTE_NAME = "TeleportToBossServer",
+	STATUS_FOLDER_NAME = "BossStatus",
+	REMAINING_ATTR_NAME = "DepthKingRemaining",
+}
+
+local nextSpawnTimestamp: number = os.time() + CONFIG.SPAWN_INTERVAL_SECONDS
+local bossActive: boolean = false
+local alertSentForCycle: boolean = false
+local cooldownByUser: { [number]: number } = {}
+
+---------------------------------------------------------------------
+-- 2. KHỞI TẠO FOLDER TRẠNG THÁI & REMOTE EVENT
+---------------------------------------------------------------------
+local statusFolder = ReplicatedStorage:FindFirstChild(CONFIG.STATUS_FOLDER_NAME)
+if not statusFolder then
+	local createdFolder = Instance.new("Folder")
+	createdFolder.Name = CONFIG.STATUS_FOLDER_NAME
+	createdFolder.Parent = ReplicatedStorage
+	statusFolder = createdFolder
+end
+
+local teleportRemote = ReplicatedStorage:FindFirstChild(CONFIG.REMOTE_NAME)
+if not teleportRemote then
+	local createdRemote = Instance.new("RemoteEvent")
+	createdRemote.Name = CONFIG.REMOTE_NAME
+	createdRemote.Parent = ReplicatedStorage
+	teleportRemote = createdRemote
+end
+assert(teleportRemote:IsA("RemoteEvent"), CONFIG.REMOTE_NAME .. " phải là RemoteEvent.")
+
+---------------------------------------------------------------------
+-- 3. CẬP NHẬT BỘ ĐẾM & MESSAGING LIÊN SERVER
+---------------------------------------------------------------------
+local function updateRemainingTime(): number
+	local remaining = math.max(0, nextSpawnTimestamp - os.time())
+	workspace:SetAttribute(CONFIG.REMAINING_ATTR_NAME, remaining)
+	statusFolder:SetAttribute(CONFIG.REMAINING_ATTR_NAME, remaining)
+	statusFolder:SetAttribute("BossActive", bossActive)
+	return remaining
+end
+
+local function publishSpawnAlert(remainingSeconds: number)
+	if alertSentForCycle then
+		return
+	end
+	alertSentForCycle = true
+
+	local payload = {
+		jobId = game.JobId,
+		placeId = game.PlaceId,
+		remaining = remainingSeconds,
+		timestamp = os.time(),
+	}
+
+	local ok, err = pcall(function()
+		MessagingService:PublishAsync(CONFIG.TOPIC_NAME, payload)
+	end)
+
+	if not ok then
+		warn("[DepthKingManager] Không thể PublishAsync:", tostring(err))
+		alertSentForCycle = false
+	end
+end
+
+local function subscribeSpawnAlerts()
+	local ok, err = pcall(function()
+		MessagingService:SubscribeAsync(CONFIG.TOPIC_NAME, function(message)
+			local data = message.Data
+			if typeof(data) == "table" and typeof(data.jobId) == "string" and data.jobId ~= "" then
+				statusFolder:SetAttribute("LatestAlertJobId", data.jobId)
+				statusFolder:SetAttribute("LatestAlertRemaining", tonumber(data.remaining) or 0)
+				statusFolder:SetAttribute("LatestAlertTimestamp", tonumber(data.timestamp) or os.time())
+			end
+		end)
+	end)
+
+	if not ok then
+		warn("[DepthKingManager] Không thể SubscribeAsync:", tostring(err))
+	end
+end
+
+---------------------------------------------------------------------
+-- 4. QUẢN LÝ VÒNG ĐỜI BOSS & DỌN DẸP SAU 10 GIÂY
+---------------------------------------------------------------------
+local function findExistingBoss(): Model?
+	for _, inst in ipairs(workspace:GetDescendants()) do
+		if inst:IsA("Model") then
+			local lower = string.lower(inst.Name)
+			if lower == "depth king" or lower == "depthking" then
+				local hum = inst:FindFirstChildOfClass("Humanoid")
+				if hum and hum.Health > 0 then
+					return inst
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function bindBossDeath(bossModel: Model)
+	local humanoid = bossModel:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		return
+	end
+
+	humanoid.Died:Once(function()
+		bossActive = false
+		nextSpawnTimestamp = os.time() + CONFIG.SPAWN_INTERVAL_SECONDS
+		alertSentForCycle = false
+		updateRemainingTime()
+
+		-- Giữ khung thời gian 10 giây cho phần thưởng/rương sau khi boss chết rồi dọn dẹp model
+		task.delay(CONFIG.LOOT_CLEANUP_SECONDS, function()
+			if bossModel and bossModel.Parent then
+				bossModel:Destroy()
+			end
+		end)
+	end)
+end
+
+local function spawnBoss()
+	if bossActive then
+		return
+	end
+
+	local existing = findExistingBoss()
+	if existing then
+		bossActive = true
+		bindBossDeath(existing)
+		return
+	end
+
+	local templateFolder = ServerScriptService:FindFirstChild(CONFIG.BOSS_TEMPLATE_FOLDER)
+	local bossTemplate = templateFolder and templateFolder:FindFirstChild(CONFIG.BOSS_NAME)
+
+	if not bossTemplate or not bossTemplate:IsA("Model") then
+		warn(string.format("[DepthKingManager] Thiếu Model '%s' trong ServerScriptService.%s", CONFIG.BOSS_NAME, CONFIG.BOSS_TEMPLATE_FOLDER))
+		return
+	end
+
+	bossActive = true
+	local bossModel = bossTemplate:Clone()
+	bossModel.Name = CONFIG.BOSS_NAME
+	bossModel.Parent = workspace
+
+	bindBossDeath(bossModel)
+end
+
+---------------------------------------------------------------------
+-- 5. XỬ LÝ DỊCH CHUYỂN HỢP LỆ TỚI JOBID MỤC TIÊU
+---------------------------------------------------------------------
+teleportRemote.OnServerEvent:Connect(function(player: Player, targetJobId: unknown)
+	if typeof(targetJobId) ~= "string" or targetJobId == "" or targetJobId == game.JobId then
+		return
+	end
+
+	local now = os.clock()
+	local lastCall = cooldownByUser[player.UserId] or 0
+	if now - lastCall < CONFIG.TELEPORT_COOLDOWN_SECONDS then
+		return
+	end
+	cooldownByUser[player.UserId] = now
+
+	local teleportOptions = Instance.new("TeleportOptions")
+	teleportOptions.ServerInstanceId = targetJobId
+
+	local ok, err = pcall(function()
+		TeleportService:TeleportAsync(game.PlaceId, { player }, teleportOptions)
+	end)
+
+	if not ok then
+		warn(string.format("[DepthKingManager] TeleportAsync lỗi cho %s: %s", player.Name, tostring(err)))
+	end
+end)
+
+---------------------------------------------------------------------
+-- 6. KHỞI CHẠY VÒNG LẶP CHÍNH
+---------------------------------------------------------------------
+subscribeSpawnAlerts()
+updateRemainingTime()
+
+task.spawn(function()
+	while true do
+		local remaining = updateRemainingTime()
+
+		if not bossActive then
+			if remaining > 0 and remaining <= CONFIG.ALERT_WINDOW_SECONDS then
+				publishSpawnAlert(remaining)
+			elseif remaining <= 0 then
+				spawnBoss()
+			end
+		end
+
+		task.wait(1)
+	end
+end)
